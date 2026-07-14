@@ -114,6 +114,13 @@
   .btn.success:hover{ background:#45a049;}
   .rate-manual{ display:flex; align-items:center; gap:8px;}
 
+  .rate-history-box{ background:var(--white); border:1px solid var(--line); padding:16px 20px; margin-bottom:26px;}
+  .rate-history-head{ display:flex; justify-content:space-between; align-items:center; gap:16px; flex-wrap:wrap;}
+  .rate-history-table-wrap{ margin-top:14px; max-height:280px; overflow-y:auto; border:1px solid var(--line);}
+  .rate-history-table-wrap table{ border:none;}
+  .rate-history-table-wrap .use-btn{ background:none; border:1px solid var(--teal); color:var(--teal-deep); font-size:11px; font-weight:700; padding:4px 10px; cursor:pointer;}
+  .rate-history-table-wrap .use-btn:hover{ background:var(--teal); color:#fff;}
+
   .bar-wrap{ background:var(--white); border:1px solid var(--line); padding:20px; margin-bottom:10px;}
   .bar{ height:32px; width:100%; display:flex; overflow:hidden; border:1px solid var(--line);}
   .bar div{ display:flex; align-items:center; justify-content:center; color:#fff; font-size:11.5px; font-weight:700; transition:width .3s;}
@@ -314,6 +321,22 @@
     </div>
     <div class="section-hint">
       הריבית בפועל משתנה בהתאם לשינויים בריבית בנק ישראל. המערכת משוכללת אפילו אם בנק ישראל חוסם קריאות (CORS) — אתה יכול להזין את הריבית ידנית או ללחוץ לניסיון משיכה אוטומטית. עדכן פעם בחודש בהתאם ל<a href="https://www.boi.org.il/" target="_blank" rel="noopener">אתר בנק ישראל</a>.
+    </div>
+
+    <div class="rate-history-box">
+      <div class="rate-history-head">
+        <div>
+          <div class="cell-label" style="margin-bottom:2px;">היסטוריית ריבית פריים</div>
+          <div class="section-hint" style="margin:0;" id="historyStatus">לחצו כדי למשוך היסטוריה מבנק ישראל</div>
+        </div>
+        <button class="btn ghost" id="fetchHistoryBtn">משוך היסטוריה מבנק ישראל</button>
+      </div>
+      <div class="rate-history-table-wrap" id="rateHistoryWrap" style="display:none;">
+        <table>
+          <thead><tr><th>תאריך</th><th class="num">ריבית בנק ישראל</th><th class="num">ריבית פריים (+1.5%)</th><th></th></tr></thead>
+          <tbody id="rateHistoryBody"></tbody>
+        </table>
+      </div>
     </div>
 
     <div class="section-title"><h2>רכיבי ההלוואה</h2><div class="rule"></div></div>
@@ -577,6 +600,8 @@ const DEFAULTS = {
 let currentPrimeBase = 3.50;
 let history = [];
 let repayments = [];
+let rateHistory = [];
+const LOAN_START_DATE = new Date(2022, 9, 1);
 
 function pmt(P, annualRatePct, months){
   const r = (annualRatePct/100)/12;
@@ -614,6 +639,47 @@ function buildSchedule(principal, annualRatePct, totalMonths, startDate){
   return rows;
 }
 
+/* ===== STORAGE LAYER =====
+   On claude.ai this uses the artifact key-value storage when present.
+   On a real deployment (Vercel, etc.) there is no window.storage, so this
+   falls back to localStorage, which is what actually gives you persistent
+   memory between visits on a real domain. Everything is wrapped in
+   try/catch so it can never throw and break the page, even inside a
+   sandboxed iframe that blocks storage access. */
+const LS_PREFIX = 'loanDashboard:';
+let memoryFallback = {};
+
+function storageSet(key, value){
+  if(typeof window.storage !== 'undefined'){
+    try{ window.storage.set(key, value).catch(()=>{}); }catch(e){}
+  }
+  try{ localStorage.setItem(LS_PREFIX+key, value); }
+  catch(e){ memoryFallback[key] = value; }
+}
+
+function storageGet(key){
+  return new Promise((resolve)=>{
+    if(typeof window.storage !== 'undefined'){
+      try{
+        window.storage.get(key).then(res=>{
+          if(res && res.value) resolve(res.value);
+          else resolve(readLocal(key));
+        }).catch(()=>resolve(readLocal(key)));
+        return;
+      }catch(e){}
+    }
+    resolve(readLocal(key));
+  });
+}
+
+function readLocal(key){
+  try{
+    const v = localStorage.getItem(LS_PREFIX+key);
+    if(v !== null) return v;
+  }catch(e){}
+  return memoryFallback[key] || null;
+}
+
 function saveState(){
   const state = {
     c1:{amount:val('c1-amount'),months:val('c1-months'),rate:val('c1-rate')},
@@ -625,28 +691,25 @@ function saveState(){
   history.push(state);
   document.getElementById('historyUndoBtn').style.opacity = history.length > 1 ? '1' : '0.5';
   document.getElementById('historyUndoBtn').style.pointerEvents = history.length > 1 ? 'auto' : 'none';
-  if(typeof window.storage !== 'undefined'){
-    try{
-      window.storage.set('loan-history', JSON.stringify(history)).catch(()=>{});
-      window.storage.set('loan-repayments', JSON.stringify(repayments)).catch(()=>{});
-    }catch(e){}
-  }
+  storageSet('loan-history', JSON.stringify(history));
+  storageSet('loan-repayments', JSON.stringify(repayments));
 }
 
 function loadState(){
-  if(typeof window.storage !== 'undefined'){
-    Promise.all([
-      window.storage.get('loan-history').catch(()=>null),
-      window.storage.get('loan-repayments').catch(()=>null)
-    ]).then(([histRes, repRes])=>{
-      try{
-        if(histRes && histRes.value) history = JSON.parse(histRes.value);
-        if(repRes && repRes.value) repayments = JSON.parse(repRes.value);
-        if(history.length > 0) restoreState(history[history.length-1]);
-        renderRepayments();
-      }catch(e){}
-    });
-  }
+  Promise.all([
+    storageGet('loan-history'),
+    storageGet('loan-repayments'),
+    storageGet('rate-history')
+  ]).then(([histVal, repVal, rateHistVal])=>{
+    try{
+      if(histVal) history = JSON.parse(histVal);
+      if(repVal) repayments = JSON.parse(repVal);
+      if(rateHistVal) rateHistory = JSON.parse(rateHistVal);
+      if(history.length > 0) restoreState(history[history.length-1]);
+      renderRepayments();
+      renderRateHistory();
+    }catch(e){}
+  });
 }
 
 function restoreState(state){
@@ -728,7 +791,7 @@ function recalc(){
 
 function renderSchedule(){
   const a1 = val('c1-amount'), m1 = val('c1-months'), r1 = val('c1-rate');
-  const startDate = new Date(2022, 9, 1);
+  const startDate = LOAN_START_DATE;
   const rows = buildSchedule(a1, r1, m1, startDate);
   const body = document.getElementById('scheduleBody');
   body.innerHTML = rows.map(r=>`
@@ -803,6 +866,67 @@ async function tryFetchRate(){
 }
 
 document.getElementById('fetchRateBtn').addEventListener('click', tryFetchRate);
+
+async function tryFetchRateHistory(){
+  const statusEl = document.getElementById('historyStatus');
+  statusEl.textContent = 'טוען היסטוריה מבנק ישראל...';
+  try{
+    const res = await fetch('https://edge.boi.gov.il/FusionEdgeServer/sdmx/v2/data/dataflow/BOI.STATISTICS/RIT/1.0?format=csv&lastNObservations=60', {signal:AbortSignal.timeout(8000)});
+    if(!res.ok) throw new Error('fail');
+    const text = await res.text();
+    const lines = text.trim().split('\n').filter(Boolean);
+    if(lines.length < 2) throw new Error('empty');
+    const header = lines[0].split(',');
+    let dateIdx = header.findIndex(h=>/TIME_PERIOD|DATE|PERIOD/i.test(h));
+    let valIdx = header.findIndex(h=>/OBS_VALUE|^VALUE$/i.test(h));
+    const rows = lines.slice(1).map(line=>{
+      const cells = line.split(',');
+      const dateCell = dateIdx>=0 ? cells[dateIdx] : cells[cells.length-3];
+      const valCell = valIdx>=0 ? cells[valIdx] : cells[cells.length-2];
+      return {date: dateCell, value: parseFloat(valCell)};
+    }).filter(r=>r.date && isFinite(r.value));
+    if(rows.length===0) throw new Error('parse');
+    rows.reverse();
+    rateHistory = rows;
+    storageSet('rate-history', JSON.stringify(rateHistory));
+    renderRateHistory();
+    statusEl.textContent = 'נטענו ' + rows.length + ' רשומות היסטוריות מבנק ישראל';
+  }catch(e){
+    if(rateHistory && rateHistory.length > 0){
+      statusEl.textContent = 'לא הצלחנו למשוך עדכון חדש (חסימת CORS) — מציגים את ההיסטוריה השמורה מהפעם האחרונה';
+      renderRateHistory();
+    } else {
+      statusEl.textContent = 'לא ניתן היה למשוך היסטוריה אוטומטית (חסימת CORS מצד בנק ישראל). בקרו ב-boi.org.il, אתרו את היסטוריית ריבית בנק ישראל, והזינו ערך רלוונטי ידנית למעלה.';
+    }
+  }
+}
+
+function renderRateHistory(){
+  if(!rateHistory || rateHistory.length === 0) return;
+  const wrap = document.getElementById('rateHistoryWrap');
+  const body = document.getElementById('rateHistoryBody');
+  wrap.style.display = 'block';
+  body.innerHTML = rateHistory.map((r,i)=>`
+    <tr><td>${r.date}</td><td class="num">${fmt2(r.value)}%</td><td class="num">${fmt2(r.value+1.5)}%</td>
+    <td><button class="use-btn" onclick="applyHistoricalRate(${i})">השתמש בערך זה</button></td></tr>`).join('');
+}
+
+function applyHistoricalRate(idx){
+  const row = rateHistory[idx];
+  if(!row) return;
+  const primeVal = row.value + 1.5;
+  document.getElementById('manualRate').value = primeVal.toFixed(2);
+  currentPrimeBase = row.value;
+  document.getElementById('primeRateDisplay').textContent = primeVal.toFixed(2);
+  document.getElementById('rateUpdatedAt').textContent = row.date + ' (מהיסטוריה)';
+  document.getElementById('rateStatus').textContent = 'עודכן מהיסטוריה';
+  document.getElementById('rateStatus').className = 'rate-status ok';
+  recalc();
+  showToast('ריבית מתאריך '+row.date+' הוחלה');
+}
+
+document.getElementById('fetchHistoryBtn').addEventListener('click', tryFetchRateHistory);
+
 document.getElementById('applyRateBtn').addEventListener('click', ()=>{
   const primeVal = parseFloat(document.getElementById('manualRate').value) || 5.50;
   currentPrimeBase = primeVal - 1.5;
@@ -812,6 +936,89 @@ document.getElementById('applyRateBtn').addEventListener('click', ()=>{
   document.getElementById('rateStatus').className = 'rate-status ok';
   recalc();
   showToast('ריבית עודכנת בהצלחה');
+});
+
+function getComponentData(n){
+  if(n===1) return {amount:val('c1-amount'), months:val('c1-months'), rate:val('c1-rate')};
+  if(n===2) return {amount:val('c2-amount'), months:val('c2-months'), rate:currentPrimeBase+val('c2-margin')};
+  return {amount:val('c3-amount'), months:val('c3-months'), rate:val('c3-rate')};
+}
+
+/* Simulates a loan with one lump-sum injection at a given month.
+   mode 'term'    -> keep the original monthly payment, so the loan finishes sooner.
+   mode 'payment' -> keep the original number of months, so the monthly payment drops. */
+function simulateLoan(principal, annualRatePct, totalMonths, injectionMonthIndex, injectionAmount, mode){
+  const r = (annualRatePct/100)/12;
+  const originalPayment = pmt(principal, annualRatePct, totalMonths);
+  let balance = principal;
+  let monthlyPayment = originalPayment;
+  let totalInterestPaid = 0;
+  let month = 0;
+  const safetyCap = totalMonths + 12;
+  while(balance > 0.5 && month < safetyCap){
+    month++;
+    if(month === injectionMonthIndex){
+      balance = Math.max(0, balance - injectionAmount);
+      if(mode === 'payment'){
+        const remainingMonths = Math.max(1, totalMonths - month + 1);
+        if(balance > 0.5) monthlyPayment = pmt(balance, annualRatePct, remainingMonths);
+        else monthlyPayment = 0;
+      }
+    }
+    if(balance <= 0.5) break;
+    const interest = balance * r;
+    let principalPortion = Math.max(0, monthlyPayment - interest);
+    if(principalPortion > balance) principalPortion = balance;
+    balance -= principalPortion;
+    totalInterestPaid += interest;
+  }
+  return {months: month, totalInterest: totalInterestPaid, monthlyPayment: monthlyPayment};
+}
+
+document.getElementById('simRunBtn').addEventListener('click', ()=>{
+  const compN = parseInt(document.getElementById('sim-comp').value);
+  const monthStr = document.getElementById('sim-month').value;
+  const injectionAmount = val('sim-amount');
+  const mode = document.querySelector('input[name="sim-mode"]:checked').value;
+
+  if(!monthStr || injectionAmount <= 0){
+    showToast('אנא מלאו חודש הפקדה וסכום הפקדה');
+    return;
+  }
+
+  const comp = getComponentData(compN);
+  const [y, m] = monthStr.split('-').map(Number);
+  const startY = LOAN_START_DATE.getFullYear(), startM = LOAN_START_DATE.getMonth()+1;
+  const injectionMonthIndex = (y - startY)*12 + (m - startM) + 1;
+
+  if(injectionMonthIndex < 1){
+    showToast('תאריך ההפקדה מוקדם מתחילת ההלוואה');
+    return;
+  }
+  if(injectionMonthIndex > comp.months){
+    showToast('תאריך ההפקדה מאוחר מתום תקופת הרכיב שנבחר');
+    return;
+  }
+  if(injectionAmount >= comp.amount){
+    showToast('סכום ההפקדה גבוה מדי ביחס ליתרת ההלוואה');
+    return;
+  }
+
+  const beforePayment = pmt(comp.amount, comp.rate, comp.months);
+  const beforeInterest = beforePayment*comp.months - comp.amount;
+  const after = simulateLoan(comp.amount, comp.rate, comp.months, injectionMonthIndex, injectionAmount, mode);
+
+  document.getElementById('sim-before-pmt').textContent = fmt(beforePayment)+' ₪';
+  document.getElementById('sim-before-months').textContent = comp.months;
+  document.getElementById('sim-before-interest').textContent = fmt(beforeInterest)+' ₪';
+
+  document.getElementById('sim-after-pmt').textContent = fmt(after.monthlyPayment)+' ₪';
+  document.getElementById('sim-after-months').textContent = after.months;
+  document.getElementById('sim-after-interest').textContent = fmt(after.totalInterest)+' ₪';
+
+  const saved = beforeInterest - after.totalInterest;
+  document.getElementById('sim-saved').textContent = fmt(saved)+' ₪';
+  showToast('הסימולציה הורצה בהצלחה');
 });
 
 document.querySelectorAll('nav.tabs button').forEach(btn=>{
